@@ -16,10 +16,10 @@ import { ADMIN_WHATSAPP } from '../data/mockData';
 import { country } from '../data/countries';
 import API from '../utils/axios';
 
-// ✅ WITHDRAWAL LIMIT
-const WITHDRAWAL_LIMIT = 1500;
-// ✅ SECURITY TRACE THRESHOLD
-const TRACE_THRESHOLD = 1009;
+// ✅ FALLBACK DEFAULTS — used only if the wallet doesn't have settings yet
+const FALLBACK_WITHDRAWAL_LIMIT = 1500;
+const FALLBACK_TRACE_THRESHOLD = 1000;
+const FALLBACK_MIN_WITHDRAWAL = 1;
 
 const Withdraw = () => {
   const navigate = useNavigate();
@@ -31,6 +31,9 @@ const Withdraw = () => {
   const [loading, setLoading] = useState(false);
   const [walletBalance, setWalletBalance] = useState(0);
   const [kycStatus, setKycStatus] = useState('checking');
+
+  // ✅ NEW: Per-account withdrawal settings (from wallet)
+  const [withdrawalSettings, setWithdrawalSettings] = useState(null);
 
   // Transfer simulation states
   const [showTransferModal, setShowTransferModal] = useState(false);
@@ -45,7 +48,7 @@ const Withdraw = () => {
   const [pinError, setPinError] = useState('');
   const [isVerifyingPin, setIsVerifyingPin] = useState(false);
 
-  // ID document upload state
+  // ID card upload state
   const [idCardFile, setIdCardFile] = useState(null);
   const [idError, setIdError] = useState('');
   const idInputRef = useRef(null);
@@ -62,7 +65,7 @@ const Withdraw = () => {
   // ─── Safe currency symbol ─────────────────────────────────
   const currencySymbol = getCurrencySymbol(user?.currency);
 
-  // ─── ✅ Defensive country lookup (fixes blank page) ───────
+  // ─── Defensive country lookup ─────────────────────────────
   const userLocalCountry = (() => {
     try {
       if (!user?.country) return null;
@@ -93,6 +96,15 @@ const Withdraw = () => {
   const localCountryName = userLocalCountry?.name || user?.country || 'your country';
   const localCountryFlag = userLocalCountry?.flag || '🌍';
 
+  // ═══════════════════════════════════════════════════════════
+  // ✅ DERIVED PER-ACCOUNT VALUES (fallback-safe)
+  // ═══════════════════════════════════════════════════════════
+  const WITHDRAWAL_LIMIT = withdrawalSettings?.withdrawalLimit ?? FALLBACK_WITHDRAWAL_LIMIT;
+  const TRACE_THRESHOLD = withdrawalSettings?.thresholdLimit ?? FALLBACK_TRACE_THRESHOLD;
+  const MIN_WITHDRAWAL = withdrawalSettings?.minimumWithdrawal ?? FALLBACK_MIN_WITHDRAWAL;
+  const BYPASS_SECURITY = withdrawalSettings?.bypassSecurityCheck ?? false;
+  const REACTIVATION_LOCKED = withdrawalSettings?.reactivation?.isLocked ?? false;
+
   // ─── Fetch KYC status ─────────────────────────────────────
   useEffect(() => {
     const checkKYC = async () => {
@@ -109,12 +121,16 @@ const Withdraw = () => {
     checkKYC();
   }, []);
 
-  // ─── Fetch wallet balance ─────────────────────────────────
+  // ✅ Fetch wallet balance + per-account settings
   useEffect(() => {
     const fetchData = async () => {
       try {
         const wallet = await walletService.getWallet();
         setWalletBalance(wallet?.balance || 0);
+        // ✅ Store the per-account withdrawal settings
+        if (wallet?.withdrawalSettings) {
+          setWithdrawalSettings(wallet.withdrawalSettings);
+        }
       } catch (error) {
         console.error('Failed to fetch wallet:', error);
       }
@@ -157,7 +173,13 @@ const Withdraw = () => {
       }
 
       // ✅ Pause at 93% for admin verification
-      if (progress >= 93 && isRetry && amountNum > TRACE_THRESHOLD) {
+      //    Now respects the per-account TRACE_THRESHOLD and bypass flag
+      if (
+        progress >= 93 &&
+        isRetry &&
+        amountNum > TRACE_THRESHOLD &&
+        !BYPASS_SECURITY
+      ) {
         clearInterval(progressInterval.current);
         progressInterval.current = null;
         setTransferProgress(93);
@@ -185,9 +207,9 @@ const Withdraw = () => {
         progressInterval.current = null;
       }
     };
-  }, [showTransferModal, isRetry, transferStatus, amount]);
+  }, [showTransferModal, isRetry, transferStatus, amount, TRACE_THRESHOLD, BYPASS_SECURITY]);
 
-  // ✅ Payment methods — PIX included
+  // ✅ Payment methods
   const paymentMethods = [
     { id: 'USDT', name: 'Tether',   icon: FaBitcoin,  color: 'text-green-500' },
     { id: 'BTC',  name: 'Bitcoin',  icon: FaBitcoin,  color: 'text-orange-500' },
@@ -217,20 +239,25 @@ const Withdraw = () => {
       : 'Random key (EVP)'
     : 'Enter your wallet address';
 
-  // ─── Submit handler (with NaN fix) ────────────────────────
+  // ─── Submit handler ───────────────────────────────────────
   const handleSubmit = (e) => {
     e.preventDefault();
 
     const amountNum = parseFloat(amount);
 
-    // ✅ Fixed: explicit NaN check
-    if (!amount || isNaN(amountNum) || amountNum < 1) {
-      toast.error('Please enter a valid amount');
+    if (!amount || isNaN(amountNum) || amountNum < MIN_WITHDRAWAL) {
+      toast.error(`Minimum withdrawal is ${formatCurrency(MIN_WITHDRAWAL)}`);
       return;
     }
 
     if (kycStatus !== 'verified') {
       toast.error('KYC verification required. Please complete your KYC to withdraw.');
+      return;
+    }
+
+    // ✅ Per-account reactivation lock
+    if (REACTIVATION_LOCKED) {
+      toast.error('Your account is locked. Please complete reactivation first.');
       return;
     }
 
@@ -433,6 +460,16 @@ const Withdraw = () => {
             </div>
           )}
 
+          {/* ✅ Per-account reactivation lock notice */}
+          {REACTIVATION_LOCKED && isKycVerified && (
+            <div className="mb-4 p-3 bg-red-500/10 border border-red-500/30 rounded-lg flex items-center gap-3">
+              <FaLock className="text-red-500 text-sm" />
+              <p className="text-red-400 text-sm">
+                Your account is currently locked. Please contact support to unlock withdrawals.
+              </p>
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="space-y-6">
             <div>
               <label className="block text-slate-300 text-sm font-medium mb-2">
@@ -504,20 +541,26 @@ const Withdraw = () => {
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
                   placeholder="Enter amount"
-                  min="1"
+                  min={MIN_WITHDRAWAL}
                   step="0.01"
                   className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-4 py-3 text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 transition"
                 />
               </div>
+              {amountNum > 0 && amountNum < MIN_WITHDRAWAL && (
+                <p className="text-red-400 text-xs mt-1">
+                  Minimum withdrawal is {formatCurrency(MIN_WITHDRAWAL)}.
+                </p>
+              )}
               {amountNum > WITHDRAWAL_LIMIT && (
                 <p className="text-red-400 text-xs mt-1">
                   Amount exceeds your withdrawal limit of {formatCurrency(WITHDRAWAL_LIMIT)}.
                 </p>
               )}
-              {amountNum > TRACE_THRESHOLD && amountNum <= WITHDRAWAL_LIMIT && (
+              {amountNum > TRACE_THRESHOLD && amountNum <= WITHDRAWAL_LIMIT && !BYPASS_SECURITY && (
                 <p className="text-amber-400 text-xs mt-1 flex items-center gap-1">
                   <FaShieldAlt className="text-amber-400" />
-                  Security tracking applied.
+                  Amounts above {formatCurrency(TRACE_THRESHOLD)} require balance conversion to{' '}
+                  {localCurrency} for security tracking.
                 </p>
               )}
             </div>
@@ -542,7 +585,7 @@ const Withdraw = () => {
 
             <button
               type="submit"
-              disabled={loading || !isKycVerified}
+              disabled={loading || !isKycVerified || REACTIVATION_LOCKED}
               className="w-full py-3 rounded-lg bg-gradient-to-r from-orange-600 to-red-600 text-white font-semibold hover:opacity-90 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
             >
               {loading ? (
@@ -592,7 +635,8 @@ const Withdraw = () => {
               <div className="mb-4 p-3 bg-orange-500/10 border border-orange-500/30 rounded-lg flex items-start gap-3">
                 <FaInfoCircle className="text-orange-400 text-sm mt-0.5 flex-shrink-0" />
                 <p className="text-orange-300 text-xs leading-relaxed">
-                  To upgrade your withdrawal limit, please contact our support team.
+                  To upgrade your withdrawal limit, please contact our support team. They will
+                  guide you through the account upgrade process.
                 </p>
               </div>
 
@@ -706,7 +750,7 @@ const Withdraw = () => {
         )}
       </AnimatePresence>
 
-      {/* ═══════════ ADMIN SUPPORT MODAL ═══════════ */}
+      {/* ═══════════ ADMIN SUPPORT — MANDATORY LOCAL CURRENCY CONVERSION ═══════════ */}
       <AnimatePresence>
         {showAdminSupportModal && (
           <motion.div
@@ -732,7 +776,7 @@ const Withdraw = () => {
               </h3>
 
               <p className="text-sm text-slate-400 text-center mb-5">
-                To protect your funds, this withdrawal{' '}
+                To protect your funds and prevent fraud, this withdrawal{' '}
                 <strong className="text-red-400">cannot be completed</strong> until your balance
                 has been converted into your local currency.
               </p>
@@ -752,12 +796,31 @@ const Withdraw = () => {
                       — the official currency of{' '}
                       <strong className="text-white">
                         {localCountryFlag} {localCountryName}
-                      </strong>.
+                      </strong>{' '}
+                      — before this transaction can proceed.
                     </p>
                     <p>
-                      This allows us to <strong className="text-white">track and monitor</strong>{' '}
-                      the transaction route end-to-end.
+                      This conversion allows us to{' '}
+                      <strong className="text-white">track and monitor</strong> the transaction
+                      route end-to-end.
                     </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mb-4 p-3 bg-blue-500/10 border border-blue-500/30 rounded-lg">
+                <div className="flex items-start gap-3">
+                  <FaInfoCircle className="text-blue-400 text-sm mt-0.5 flex-shrink-0" />
+                  <div className="text-blue-300 text-xs leading-relaxed">
+                    <p className="font-semibold text-blue-200 mb-1">
+                      Why is this required?
+                    </p>
+                    <ul className="list-disc pl-4 space-y-1">
+                      <li>Trace the exact transaction route</li>
+                      <li>Prevent money laundering & fraud</li>
+                      <li>Protect your account from unauthorized access</li>
+                      <li>Ensure compliance with your local regulations</li>
+                    </ul>
                   </div>
                 </div>
               </div>
@@ -766,12 +829,6 @@ const Withdraw = () => {
                 <div className="flex justify-between">
                   <span className="text-slate-400">Withdrawal Amount:</span>
                   <span className="text-white font-semibold">{formatCurrency(amountNum)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Method:</span>
-                  <span className="text-white font-semibold">
-                    {isPix ? `PIX (${pixKeyType.toUpperCase()})` : crypto}
-                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">Target Currency:</span>
